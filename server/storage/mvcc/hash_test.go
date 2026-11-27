@@ -232,3 +232,63 @@ func TestHasherStoreFull(t *testing.T) {
 		t.Errorf("Didn't expect error for new revision, err: %v", err)
 	}
 }
+
+func TestHasherStoreZeroRevisionDoesNotShadowLatest(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer cleanup(s, b)
+
+	rev := s.Put([]byte("foo"), []byte("bar"), lease.NoLease)
+	s.HashStorage().Store(KeyValueHash{Hash: 123, CompactRevision: -1, Revision: 0})
+
+	want, wantCurRev, err := s.HashStorage().HashByRev(rev)
+	require.NoError(t, err)
+	got, gotCurRev, err := s.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+
+	require.Equal(t, want, got)
+	require.Equal(t, wantCurRev, gotCurRev)
+}
+
+// TestHashByRevEmptyKeepAfterCompaction ensures that HashByRev still filters
+// obsolete pre-compaction revisions when all keys have been deleted and
+// kvindex.Keep returns a non-nil empty map.
+func TestHashByRevEmptyKeepAfterCompaction(t *testing.T) {
+	setup := func() *store {
+		b, _ := betesting.NewDefaultTmpBackend(t)
+		s := NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+		t.Cleanup(func() { cleanup(s, b) })
+		return s
+	}
+
+	leader := setup()
+	follower := setup()
+
+	t.Log("seed identical history ending with all keys deleted after a prior compaction")
+	var deleteRev int64
+	for _, s := range []*store{leader, follower} {
+		putRev := s.Put([]byte("k1"), []byte("v1"), 0)
+		ch, err := s.Compact(traceutil.TODO(), putRev)
+		require.NoError(t, err)
+		if ch != nil {
+			<-ch
+		}
+		_, deleteRev = s.DeleteRange([]byte("k1"), nil)
+		s.Commit()
+	}
+
+	t.Log("follower computes HashByRev before Compact(deleteRev) while keep map is empty")
+	followerHash, _, err := follower.HashStorage().HashByRev(deleteRev)
+	require.NoError(t, err)
+
+	t.Log("leader completes Compact(deleteRev) and returns cached compaction hash")
+	ch, err := leader.Compact(traceutil.TODO(), deleteRev)
+	require.NoError(t, err)
+	if ch != nil {
+		<-ch
+	}
+	leaderHash, _, err := leader.HashStorage().HashByRev(deleteRev)
+	require.NoError(t, err)
+
+	require.Equal(t, leaderHash, followerHash)
+}
